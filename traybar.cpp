@@ -26,6 +26,7 @@
 #include <ws2ipdef.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 #include <shlobj.h>
 #include <iphlpapi.h>
 
@@ -35,7 +36,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <exception>
+#include <memory>
 #include <vector>
+
+#if !defined(_M_X64) || defined(_M_ARM64EC)
+#error "traybar requires an x64 (AMD64) MSVC target"
+#endif
 
 namespace {
 
@@ -81,6 +88,7 @@ constexpr int kRamRowHeight = 20;
 constexpr int kRamBarTop = 128;
 constexpr int kNetTop = 151;
 constexpr int kNetRowHeight = 22;
+constexpr int kNetLabelReserve = 44;
 constexpr int kWindowMargin = 24;
 
 constexpr int kYellowThreshold = 65;
@@ -147,16 +155,16 @@ void FormatRate(double bytesPerSecond, wchar_t* buffer, size_t bufferCount) {
     }
     buffer[0] = L'\0';
     if (!std::isfinite(bytesPerSecond) || bytesPerSecond <= 0.0) {
-        swprintf_s(buffer, bufferCount, L"0 B/s");
+        _snwprintf_s(buffer, bufferCount, _TRUNCATE, L"0 B/s");
         return;
     }
     if (bytesPerSecond < 1024.0) {
         const auto whole = static_cast<unsigned long long>(bytesPerSecond);
-        swprintf_s(buffer, bufferCount, L"%llu B/s", whole);
+        _snwprintf_s(buffer, bufferCount, _TRUNCATE, L"%llu B/s", whole);
     } else if (bytesPerSecond < 1024.0 * 1024.0) {
-        swprintf_s(buffer, bufferCount, L"%.1f KB/s", bytesPerSecond / 1024.0);
+        _snwprintf_s(buffer, bufferCount, _TRUNCATE, L"%.1f KB/s", bytesPerSecond / 1024.0);
     } else {
-        swprintf_s(buffer, bufferCount, L"%.1f MB/s", bytesPerSecond / (1024.0 * 1024.0));
+        _snwprintf_s(buffer, bufferCount, _TRUNCATE, L"%.1f MB/s", bytesPerSecond / (1024.0 * 1024.0));
     }
 }
 
@@ -184,8 +192,14 @@ void EnablePerMonitorDpiAwareness() {
     if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         return;
     }
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+        return;  // Already set for this process (for example by a manifest).
+    }
     // V2 unavailable: stay per-monitor with V1 instead of dropping to system-aware.
     if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)) {
+        return;
+    }
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
         return;
     }
     // Last-resort fallback for hosts that know neither per-monitor context.
@@ -229,6 +243,30 @@ bool NotifyExistingInstance() {
     return false;
 }
 
+enum class MutexAcquireResult {
+    Acquired,
+    AlreadyExists,
+    Failed,
+};
+
+// Attempts to become the single owner of the per-session mutex. ERROR_ACCESS_DENIED
+// means another instance owns it in a different security context.
+MutexAcquireResult TryAcquireInstanceMutex(HANDLE& mutex) {
+    mutex = nullptr;
+    SetLastError(0);
+    HANDLE handle = CreateMutexW(nullptr, FALSE, kMutexName);
+    if (handle == nullptr) {
+        return (GetLastError() == ERROR_ACCESS_DENIED) ? MutexAcquireResult::AlreadyExists
+                                                       : MutexAcquireResult::Failed;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(handle);
+        return MutexAcquireResult::AlreadyExists;
+    }
+    mutex = handle;
+    return MutexAcquireResult::Acquired;
+}
+
 // ---------------------------------------------------------------------------
 // Monitor / settings / window-region helpers
 // ---------------------------------------------------------------------------
@@ -256,6 +294,60 @@ bool IsRectVisibleOnAnyMonitor(const RECT& rect) {
     return query.visible;
 }
 
+bool GetPrimaryWorkArea(RECT& workArea);
+
+BOOL CALLBACK PrimaryMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM lParam) {
+    auto* primary = reinterpret_cast<HMONITOR*>(lParam);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info) && (info.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+        *primary = monitor;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HMONITOR GetPrimaryMonitor() {
+    HMONITOR primary = nullptr;
+    EnumDisplayMonitors(nullptr, nullptr, PrimaryMonitorProc, reinterpret_cast<LPARAM>(&primary));
+    if (primary == nullptr) {
+        primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    return primary;
+}
+
+using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*);
+
+// Resolves the effective DPI of an arbitrary monitor without linking Shcore.
+// Returns 0 when the API is unavailable so callers can fall back to 96.
+UINT GetMonitorDpi(HMONITOR monitor) {
+    if (monitor == nullptr) {
+        return 0;
+    }
+    static const GetDpiForMonitorFn getDpiForMonitor = []() -> GetDpiForMonitorFn {
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        if (shcore == nullptr) {
+            shcore = LoadLibraryW(L"shcore.dll");
+        }
+        return (shcore != nullptr)
+                   ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"))
+                   : nullptr;
+    }();
+    if (getDpiForMonitor == nullptr) {
+        return 0;
+    }
+    UINT dpiX = 0;
+    UINT dpiY = 0;
+    if (SUCCEEDED(getDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX > 0) {
+        return dpiX;
+    }
+    return 0;
+}
+
+int ScaleForDpi(int logicalPixels, UINT dpi) {
+    return MulDiv(logicalPixels, static_cast<int>(dpi == 0 ? 96 : dpi), 96);
+}
+
 // Pulls a rectangle fully inside the work area of the monitor it overlaps most.
 // A saved position can point at a monitor that was since unplugged or rearranged,
 // and "visible enough to pass the 32x32 test" still means half the widget hangs
@@ -264,10 +356,12 @@ RECT ClampRectToNearestWorkArea(const RECT& rect) {
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     const HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-    if (monitor == nullptr || !GetMonitorInfoW(monitor, &info)) {
+    RECT work{};
+    if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+        work = info.rcWork;
+    } else if (!GetPrimaryWorkArea(work)) {
         return rect;
     }
-    const RECT& work = info.rcWork;
     if (work.right <= work.left || work.bottom <= work.top) {
         return rect;
     }
@@ -293,17 +387,19 @@ RECT ClampRectToNearestWorkArea(const RECT& rect) {
 }
 
 bool GetPrimaryWorkArea(RECT& workArea) {
-    const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    const HMONITOR primary = GetPrimaryMonitor();
     if (primary != nullptr) {
         MONITORINFO info{};
         info.cbSize = sizeof(info);
-        if (GetMonitorInfoW(primary, &info)) {
+        if (GetMonitorInfoW(primary, &info) &&
+            info.rcWork.right > info.rcWork.left && info.rcWork.bottom > info.rcWork.top) {
             workArea = info.rcWork;
-            return (workArea.right > workArea.left && workArea.bottom > workArea.top);
+            return true;
         }
     }
-    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0)) {
-        return (workArea.right > workArea.left && workArea.bottom > workArea.top);
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0) &&
+        workArea.right > workArea.left && workArea.bottom > workArea.top) {
+        return true;
     }
     workArea = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     return (workArea.right > workArea.left && workArea.bottom > workArea.top);
@@ -317,6 +413,7 @@ bool IsInsideRoundedRect(double x, double y, double left, double top, double rig
     if (x < left || x > right || y < top || y > bottom) {
         return false;
     }
+    radius = std::clamp(radius, 0.0, std::min((right - left) * 0.5, (bottom - top) * 0.5));
     double closestX = x;
     if (closestX < left + radius) {
         closestX = left + radius;
@@ -354,7 +451,17 @@ void FillRoundedRectGdi(HDC dc, int left, int top, int right, int bottom, int el
 }
 
 HICON CreateTrayIconProgrammatic() {
-    constexpr int kSize = 32;
+    // Render at the shell's small-icon size for the current DPI instead of
+    // scaling a fixed 32 px icon down on 100-175% displays.
+    int iconSize = GetSystemMetrics(SM_CXSMICON);
+    if (iconSize < 16 || iconSize > 32) {
+        iconSize = 32;
+    }
+    const int kSize = iconSize;
+    const auto S = [kSize](int logical) {
+        return std::max(1, MulDiv(logical, kSize, 32));
+    };
+    const double cornerRadius = static_cast<double>(kSize) * 8.0 / 32.0;
 
     BITMAPINFO colorInfo{};
     colorInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -388,14 +495,14 @@ HICON CreateTrayIconProgrammatic() {
     // GDI artwork: dark rounded tile, cyan border, three rising signal bars.
     RECT full{0, 0, kSize, kSize};
     FillRect(dc, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    FillRoundedRectGdi(dc, 0, 0, kSize, kSize, 16, kColorPanel);
+    FillRoundedRectGdi(dc, 0, 0, kSize, kSize, S(16), kColorPanel);
 
-    HPEN borderPen = CreatePen(PS_SOLID, 2, kColorCyan);
+    HPEN borderPen = CreatePen(PS_SOLID, S(2), kColorCyan);
     if (borderPen != nullptr) {
         HGDIOBJ oldPen = SelectObject(dc, borderPen);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
         if (IsValidGdiObject(oldPen) && IsValidGdiObject(oldBrush)) {
-            RoundRect(dc, 1, 1, kSize - 1, kSize - 1, 14, 14);
+            RoundRect(dc, S(1), S(1), kSize - S(1), kSize - S(1), S(14), S(14));
         }
         if (IsValidGdiObject(oldBrush)) {
             SelectObject(dc, oldBrush);
@@ -407,16 +514,22 @@ HICON CreateTrayIconProgrammatic() {
     }
 
     constexpr int kBarCount = 3;
-    const int barX[kBarCount] = {8, 14, 20};
-    const int barTop[kBarCount] = {17, 12, 7};
+    const int barX[kBarCount] = {S(8), S(14), S(20)};
+    const int barTop[kBarCount] = {S(17), S(12), S(7)};
+    const int barWidth = S(4);
+    const int barBottom = S(24);
+    const int barEllipse = S(4);
     const COLORREF barColors[kBarCount] = {kColorGreen, kColorCyan, kColorYellow};
     for (int i = 0; i < kBarCount; ++i) {
-        FillRoundedRectGdi(dc, barX[i], barTop[i], barX[i] + 4, 24, 4, barColors[i]);
+        FillRoundedRectGdi(dc, barX[i], barTop[i], barX[i] + barWidth, barBottom, barEllipse, barColors[i]);
     }
 
     // Put the DIB back into the state it had before selection.
     SelectObject(dc, previousBitmap);
     DeleteDC(dc);
+
+    // Flush batched GDI operations before touching DIB bits directly.
+    GdiFlush();
 
     // GDI leaves the alpha byte at zero. The icon uses binary alpha, so it is
     // valid under both straight and premultiplied interpretation.
@@ -425,22 +538,30 @@ HICON CreateTrayIconProgrammatic() {
         for (int x = 0; x < kSize; ++x) {
             const bool inside = IsInsideRoundedRect(x + 0.5, y + 0.5, 0.0, 0.0,
                                                      static_cast<double>(kSize),
-                                                     static_cast<double>(kSize), 8.0);
+                                                     static_cast<double>(kSize), cornerRadius);
             pixels[(y * kSize + x) * 4 + 3] = inside ? 255u : 0u;
         }
     }
 
-    // AND mask: 1 = transparent, 0 = opaque. 32 px wide -> 4-byte stride.
-    BITMAPINFO maskInfo{};
-    maskInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    maskInfo.bmiHeader.biWidth = kSize;
-    maskInfo.bmiHeader.biHeight = -kSize;
-    maskInfo.bmiHeader.biPlanes = 1;
-    maskInfo.bmiHeader.biBitCount = 1;
-    maskInfo.bmiHeader.biCompression = BI_RGB;
+    // AND mask: 1 = transparent, 0 = opaque. BITMAPINFO only reserves one
+    // RGBQUAD, while a 1bpp DIB with biClrUsed == 0 uses two palette entries.
+    struct MaskBitmapInfo {
+        BITMAPINFOHEADER header;
+        RGBQUAD colors[2];
+    };
+    MaskBitmapInfo maskInfo{};
+    maskInfo.header.biSize = sizeof(BITMAPINFOHEADER);
+    maskInfo.header.biWidth = kSize;
+    maskInfo.header.biHeight = -kSize;
+    maskInfo.header.biPlanes = 1;
+    maskInfo.header.biBitCount = 1;
+    maskInfo.header.biCompression = BI_RGB;
+    maskInfo.colors[0] = RGBQUAD{0, 0, 0, 0};
+    maskInfo.colors[1] = RGBQUAD{255, 255, 255, 0};
 
     void* maskBits = nullptr;
-    HBITMAP maskBitmap = CreateDIBSection(nullptr, &maskInfo, DIB_RGB_COLORS, &maskBits, nullptr, 0);
+    HBITMAP maskBitmap = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&maskInfo),
+                                          DIB_RGB_COLORS, &maskBits, nullptr, 0);
     if (maskBitmap == nullptr || maskBits == nullptr) {
         if (maskBitmap != nullptr) {
             DeleteObject(maskBitmap);
@@ -449,16 +570,16 @@ HICON CreateTrayIconProgrammatic() {
         return nullptr;
     }
 
-    constexpr int kMaskStride = ((kSize + 31) / 32) * 4;
+    const int maskStride = ((kSize + 31) / 32) * 4;
     auto* mask = static_cast<std::uint8_t*>(maskBits);
-    ZeroMemory(mask, static_cast<size_t>(kMaskStride * kSize));
+    ZeroMemory(mask, static_cast<size_t>(maskStride * kSize));
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
             const bool inside = IsInsideRoundedRect(x + 0.5, y + 0.5, 0.0, 0.0,
                                                      static_cast<double>(kSize),
-                                                     static_cast<double>(kSize), 8.0);
+                                                     static_cast<double>(kSize), cornerRadius);
             if (!inside) {
-                mask[y * kMaskStride + (x / 8)] |= static_cast<std::uint8_t>(0x80u >> (x % 8));
+                mask[y * maskStride + (x / 8)] |= static_cast<std::uint8_t>(0x80u >> (x % 8));
             }
         }
     }
@@ -482,6 +603,14 @@ struct NetworkBaseline {
     ULONGLONG luid = 0;
     ULONGLONG inOctets = 0;
     ULONGLONG outOctets = 0;
+};
+
+struct MibTableDeleter {
+    void operator()(MIB_IF_TABLE2* table) const noexcept {
+        if (table != nullptr) {
+            FreeMibTable(table);
+        }
+    }
 };
 
 class TraybarApp {
@@ -517,7 +646,7 @@ private:
     int Scale(int logicalPixels) const;
     void OnDpiChanged(UINT newDpi, const RECT* suggestedRect);
     void UpdateWindowRegion(int width, int height);
-    RECT ComputeInitialRect(int width, int height) const;
+    RECT ComputeInitialRect(UINT& dpi) const;
 
     // Fonts and drawing objects.
     bool RebuildFonts();
@@ -569,7 +698,7 @@ private:
     bool m_pendingShowRequest = false;
 
     // Settings.
-    wchar_t m_settingsPath[512] = {};
+    wchar_t m_settingsPath[1024] = {};
     bool m_visible = true;
     bool m_topmost = true;
     bool m_hasSavedPosition = false;
@@ -626,6 +755,7 @@ private:
 
     // Interaction state.
     bool m_dragging = false;
+    bool m_dragMoved = false;
     int m_dragOffsetX = 0;
     int m_dragOffsetY = 0;
     bool m_menuOpen = false;
@@ -643,6 +773,9 @@ TraybarApp::~TraybarApp() {
 int TraybarApp::Run() {
     m_taskbarCreatedMessage = RegisterWindowMessageW(kTaskbarCreatedMessageName);
     m_showWidgetMessage = RegisterWindowMessageW(kShowWidgetMessageName);
+    if (m_taskbarCreatedMessage == 0 || m_showWidgetMessage == 0) {
+        OutputDebugStringW(L"traybar: RegisterWindowMessageW failed; tray recovery or second-instance show may be unavailable\n");
+    }
 
     LoadSettings();
 
@@ -678,8 +811,14 @@ int TraybarApp::Run() {
             exitCode = static_cast<int>(message.wParam);
             break;
         }
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        try {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        } catch (const std::exception&) {
+            OutputDebugStringW(L"traybar: exception escaped window procedure\n");
+            exitCode = 1;
+            break;
+        }
     }
 
     Shutdown();
@@ -735,8 +874,9 @@ LRESULT TraybarApp::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM
     case WM_TIMER:
         if (static_cast<UINT_PTR>(wParam) == kTimerMetrics) {
             OnTimer();
+            return 0;
         }
-        return 0;
+        break;
     case kTrayCallbackMessage:
         OnTrayCallback(wParam, lParam);
         return 0;
@@ -752,17 +892,24 @@ LRESULT TraybarApp::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM
     case WM_CAPTURECHANGED:
         if (m_dragging) {
             m_dragging = false;
-            SaveSettings();
+            if (m_dragMoved) {
+                m_dragMoved = false;
+                SaveSettings();
+            }
         }
         return 0;
     case WM_CLOSE:
         SaveSettings();
-        DestroyWindow(hwnd);
+        if (!DestroyWindow(hwnd)) {
+            OutputDebugStringW(L"traybar: DestroyWindow failed on WM_CLOSE\n");
+        }
         return 0;
     case WM_ENDSESSION:
         if (wParam != 0) {
             SaveSettings();
-            DestroyWindow(hwnd);
+            if (!DestroyWindow(hwnd)) {
+                OutputDebugStringW(L"traybar: DestroyWindow failed on WM_ENDSESSION\n");
+            }
         }
         return 0;
     case WM_DESTROY:
@@ -829,13 +976,15 @@ void TraybarApp::CreateTrayIconResource() {
 }
 
 bool TraybarApp::InitializeUi() {
-    UINT dpi = GetDpiForWindow(m_hwnd);
-    if (dpi == 0) {
-        dpi = 96;
-    }
+    // Pick the DPI of the monitor that will actually host the window (the saved
+    // position's monitor or the primary one) before scaling fonts and layout.
+    UINT dpi = 96;
+    const RECT initial = ComputeInitialRect(dpi);
     m_dpi = dpi;
 
-    if (!RebuildFonts() || !CreateDrawingObjects()) {
+    const bool fontsOk = RebuildFonts();
+    const bool objectsOk = CreateDrawingObjects();
+    if (!fontsOk || !objectsOk) {
         OutputDebugStringW(L"traybar: failed to create GDI resources\n");
         return false;
     }
@@ -844,9 +993,8 @@ bool TraybarApp::InitializeUi() {
         m_qpcFrequency.QuadPart = 0;
     }
 
-    const int width = Scale(kWindowWidth);
-    const int height = Scale(kWindowHeight);
-    const RECT initial = ComputeInitialRect(width, height);
+    const int width = initial.right - initial.left;
+    const int height = initial.bottom - initial.top;
 
     UINT flags = SWP_NOACTIVATE;
     if (m_visible) {
@@ -858,9 +1006,16 @@ bool TraybarApp::InitializeUi() {
     }
 
     // The placed rect may differ from the stored one (clamped onto a monitor that
-    // actually exists), so keep the cached coordinates in sync with reality.
-    m_savedX = initial.left;
-    m_savedY = initial.top;
+    // actually exists, or adjusted by WM_DPICHANGED), so keep the cached
+    // coordinates in sync with the real window.
+    RECT placed{};
+    if (GetWindowRect(m_hwnd, &placed)) {
+        m_savedX = placed.left;
+        m_savedY = placed.top;
+    } else {
+        m_savedX = initial.left;
+        m_savedY = initial.top;
+    }
     m_hasSavedPosition = true;
 
     // WM_SIZE normally updates the region; a direct refresh also covers a no-op move.
@@ -919,9 +1074,18 @@ void TraybarApp::Shutdown() {
     }
     m_cleanedUp = true;
 
+    // UnregisterClassW fails with ERROR_CLASS_HAS_WINDOWS while a window of the
+    // class still exists, so tear down any surviving window first.
+    if (m_hwnd != nullptr) {
+        if (!DestroyWindow(m_hwnd)) {
+            OutputDebugStringW(L"traybar: DestroyWindow failed in Shutdown\n");
+        }
+    }
     ReleaseResources();
     if (m_classRegistered) {
-        UnregisterClassW(kWindowClassName, m_instance);
+        if (!UnregisterClassW(kWindowClassName, m_instance)) {
+            OutputDebugStringW(L"traybar: UnregisterClassW failed\n");
+        }
         m_classRegistered = false;
     }
 }
@@ -935,11 +1099,15 @@ bool TraybarApp::EnsureSettingsPath() {
         return true;
     }
 
-    wchar_t appData[MAX_PATH] = {};
-    const HRESULT hr = SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData);
-    if (FAILED(hr) || appData[0] == L'\0') {
-        const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
-        if (length == 0 || length >= ARRAYSIZE(appData)) {
+    // Prefer the environment variable (supports long profile paths) and keep
+    // SHGetFolderPathW as the documented fallback.
+    wchar_t appData[1024] = {};
+    const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
+    if (length == 0 || length >= ARRAYSIZE(appData)) {
+        appData[0] = L'\0';
+        const HRESULT hr = SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData);
+        if (FAILED(hr) || appData[0] == L'\0') {
+            OutputDebugStringW(L"traybar: cannot resolve APPDATA\n");
             return false;
         }
     }
@@ -952,8 +1120,9 @@ bool TraybarApp::EnsureSettingsPath() {
         return false;
     }
 
-    wchar_t directory[512] = {};
-    if (swprintf_s(directory, ARRAYSIZE(directory), L"%ls\\%ls", appData, kSettingsDirName) < 0) {
+    wchar_t directory[1024] = {};
+    if (_snwprintf_s(directory, ARRAYSIZE(directory), _TRUNCATE, L"%ls\\%ls", appData, kSettingsDirName) < 0) {
+        OutputDebugStringW(L"traybar: settings directory path is too long\n");
         return false;
     }
 
@@ -962,13 +1131,15 @@ bool TraybarApp::EnsureSettingsPath() {
         const DWORD attributes = GetFileAttributesW(directory);
         if (error != ERROR_ALREADY_EXISTS || attributes == INVALID_FILE_ATTRIBUTES ||
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            OutputDebugStringW(L"traybar: cannot create settings directory\n");
             return false;
         }
     }
 
-    if (swprintf_s(m_settingsPath, ARRAYSIZE(m_settingsPath), L"%ls\\%ls",
-                   directory, kSettingsFileName) < 0) {
+    if (_snwprintf_s(m_settingsPath, ARRAYSIZE(m_settingsPath), _TRUNCATE,
+                     L"%ls\\%ls", directory, kSettingsFileName) < 0) {
         m_settingsPath[0] = L'\0';
+        OutputDebugStringW(L"traybar: settings file path is too long\n");
         return false;
     }
     return true;
@@ -978,7 +1149,7 @@ bool TraybarApp::ReadSettingsInt(const wchar_t* key, int& value) const {
     wchar_t buffer[64] = {};
     const DWORD copied = GetPrivateProfileStringW(kSettingsSection, key, L"", buffer,
                                                   ARRAYSIZE(buffer), m_settingsPath);
-    if (copied == 0 || buffer[0] == L'\0') {
+    if (copied == 0 || copied >= ARRAYSIZE(buffer) - 1 || buffer[0] == L'\0') {
         return false;
     }
     wchar_t* end = nullptr;
@@ -1000,7 +1171,7 @@ bool TraybarApp::ReadSettingsBool(const wchar_t* key, bool defaultValue) const {
     wchar_t buffer[16] = {};
     const DWORD copied = GetPrivateProfileStringW(kSettingsSection, key, L"", buffer,
                                                   ARRAYSIZE(buffer), m_settingsPath);
-    if (copied == 0) {
+    if (copied == 0 || copied >= ARRAYSIZE(buffer) - 1) {
         return defaultValue;
     }
 
@@ -1064,6 +1235,7 @@ bool TraybarApp::SaveSettings() {
 
     int x = m_savedX;
     int y = m_savedY;
+    bool havePosition = false;
     if (m_hwnd != nullptr) {
         RECT rect{};
         if (GetWindowRect(m_hwnd, &rect)) {
@@ -1072,30 +1244,61 @@ bool TraybarApp::SaveSettings() {
             m_savedX = x;
             m_savedY = y;
             m_hasSavedPosition = true;
+            havePosition = true;
         }
     }
-
-    wchar_t number[32] = {};
-    bool ok = true;
-
-    swprintf_s(number, ARRAYSIZE(number), L"%d", x);
-    if (!WritePrivateProfileStringW(kSettingsSection, L"x", number, m_settingsPath)) {
-        ok = false;
+    if (!havePosition && m_hasSavedPosition) {
+        x = m_savedX;
+        y = m_savedY;
+        havePosition = true;
     }
-    swprintf_s(number, ARRAYSIZE(number), L"%d", y);
-    if (!WritePrivateProfileStringW(kSettingsSection, L"y", number, m_settingsPath)) {
-        ok = false;
-    }
-    if (!WritePrivateProfileStringW(kSettingsSection, L"visible", m_visible ? L"1" : L"0", m_settingsPath)) {
-        ok = false;
-    }
-    if (!WritePrivateProfileStringW(kSettingsSection, L"topmost", m_topmost ? L"1" : L"0", m_settingsPath)) {
-        ok = false;
+    if (!havePosition) {
+        OutputDebugStringW(L"traybar: SaveSettings skipped: no valid window position\n");
+        return false;
     }
 
-    // Ask the profile subsystem to flush cached data for this file.
-    WritePrivateProfileStringW(nullptr, nullptr, nullptr, m_settingsPath);
-    return ok;
+    // Write the complete INI into a temporary file in the same directory and
+    // atomically replace settings.ini, so a failed write cannot leave a mix of old
+    // and new keys. The file is intentionally ANSI/ASCII: all keys and values are
+    // ASCII and GetPrivateProfileStringW reads that format without a BOM.
+    wchar_t tempPath[ARRAYSIZE(m_settingsPath) + 8] = {};
+    if (swprintf_s(tempPath, ARRAYSIZE(tempPath), L"%ls.tmp", m_settingsPath) < 0) {
+        OutputDebugStringW(L"traybar: SaveSettings temp path is too long\n");
+        return false;
+    }
+
+    char content[256] = {};
+    const int contentLength = _snprintf_s(content, ARRAYSIZE(content), _TRUNCATE,
+                                          "[%ls]\r\nx=%d\r\ny=%d\r\nvisible=%d\r\ntopmost=%d\r\n",
+                                          kSettingsSection, x, y, m_visible ? 1 : 0, m_topmost ? 1 : 0);
+    if (contentLength < 0) {
+        OutputDebugStringW(L"traybar: SaveSettings content formatting failed\n");
+        return false;
+    }
+
+    HANDLE file = CreateFileW(tempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        OutputDebugStringW(L"traybar: SaveSettings failed to create temporary file\n");
+        return false;
+    }
+    const DWORD byteCount = static_cast<DWORD>(contentLength);
+    DWORD writtenBytes = 0;
+    const BOOL writeOk = WriteFile(file, content, byteCount, &writtenBytes, nullptr);
+    const BOOL flushOk = (writeOk && writtenBytes == byteCount) ? FlushFileBuffers(file) : FALSE;
+    CloseHandle(file);
+    if (!writeOk || writtenBytes != byteCount || !flushOk) {
+        DeleteFileW(tempPath);
+        OutputDebugStringW(L"traybar: SaveSettings failed to write temporary file\n");
+        return false;
+    }
+
+    if (!MoveFileExW(tempPath, m_settingsPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tempPath);
+        OutputDebugStringW(L"traybar: SaveSettings failed to replace settings file\n");
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,27 +1309,70 @@ int TraybarApp::Scale(int logicalPixels) const {
     return MulDiv(logicalPixels, static_cast<int>(m_dpi), 96);
 }
 
-RECT TraybarApp::ComputeInitialRect(int width, int height) const {
+RECT TraybarApp::ComputeInitialRect(UINT& dpi) const {
     if (m_hasSavedPosition) {
-        const RECT saved{m_savedX, m_savedY, m_savedX + width, m_savedY + height};
+        // Resolve the DPI of the monitor the saved top-left belongs to before
+        // measuring the restored rectangle; otherwise a mixed-DPI setup can
+        // pick/clamp to the wrong monitor.
+        const HMONITOR savedMonitor = MonitorFromPoint(POINT{m_savedX, m_savedY}, MONITOR_DEFAULTTONEAREST);
+        UINT savedDpi = GetMonitorDpi(savedMonitor);
+        if (savedDpi == 0) {
+            savedDpi = 96;
+        }
+        const int savedWidth = ScaleForDpi(kWindowWidth, savedDpi);
+        const int savedHeight = ScaleForDpi(kWindowHeight, savedDpi);
+        const RECT saved{m_savedX, m_savedY, m_savedX + savedWidth, m_savedY + savedHeight};
         if (IsRectVisibleOnAnyMonitor(saved)) {
-            return ClampRectToNearestWorkArea(saved);
+            const HMONITOR target = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+            UINT targetDpi = GetMonitorDpi(target);
+            if (targetDpi == 0) {
+                targetDpi = savedDpi;
+            }
+            const int width = ScaleForDpi(kWindowWidth, targetDpi);
+            const int height = ScaleForDpi(kWindowHeight, targetDpi);
+            dpi = targetDpi;
+            return ClampRectToNearestWorkArea(RECT{m_savedX, m_savedY, m_savedX + width, m_savedY + height});
         }
     }
 
+    const HMONITOR primary = GetPrimaryMonitor();
+    UINT primaryDpi = GetMonitorDpi(primary);
+    if (primaryDpi == 0) {
+        primaryDpi = 96;
+    }
+    const int width = ScaleForDpi(kWindowWidth, primaryDpi);
+    const int height = ScaleForDpi(kWindowHeight, primaryDpi);
+    dpi = primaryDpi;
+
     RECT work{};
-    if (GetPrimaryWorkArea(work)) {
-        const int margin = Scale(kWindowMargin);
-        const int x = std::max(work.left + margin, work.right - width - margin);
-        const int y = std::max(work.top + margin, work.bottom - height - margin);
+    bool haveWork = false;
+    if (primary != nullptr) {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(primary, &info) &&
+            info.rcWork.right > info.rcWork.left && info.rcWork.bottom > info.rcWork.top) {
+            work = info.rcWork;
+            haveWork = true;
+        }
+    }
+    if (!haveWork && !GetPrimaryWorkArea(work)) {
+        const int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+        const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+        const int marginFallback = ScaleForDpi(kWindowMargin, primaryDpi);
+        const int x = std::max(0, screenWidth - width - marginFallback);
+        const int y = std::max(0, screenHeight - height - marginFallback);
         return RECT{x, y, x + width, y + height};
     }
 
-    const int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-    const int margin = Scale(kWindowMargin);
-    const int x = std::max(0, screenWidth - width - margin);
-    const int y = std::max(0, screenHeight - height - margin);
+    const int margin = ScaleForDpi(kWindowMargin, primaryDpi);
+    const int workLeft = static_cast<int>(work.left);
+    const int workTop = static_cast<int>(work.top);
+    const int workRight = static_cast<int>(work.right);
+    const int workBottom = static_cast<int>(work.bottom);
+    const int maxX = std::max(workLeft, workRight - width);
+    const int maxY = std::max(workTop, workBottom - height);
+    const int x = std::clamp(workRight - width - margin, workLeft, maxX);
+    const int y = std::clamp(workBottom - height - margin, workTop, maxY);
     return RECT{x, y, x + width, y + height};
 }
 
@@ -1152,7 +1398,6 @@ void TraybarApp::OnDpiChanged(UINT newDpi, const RECT* suggestedRect) {
     if (newDpi == 0) {
         newDpi = 96;
     }
-    const UINT previousDpi = (m_dpi == 0) ? 96 : m_dpi;
     m_dpi = newDpi;
 
     // Both helpers build new resources before replacing the old ones, so a
@@ -1175,14 +1420,25 @@ void TraybarApp::OnDpiChanged(UINT newDpi, const RECT* suggestedRect) {
         y = suggestedRect->top;
     }
 
-    if (!SetWindowPos(m_hwnd, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE)) {
-        // The window kept its old geometry, so resources built for the new scale no
-        // longer match it. Roll the DPI back and rebuild for the old one rather than
-        // leaving a mismatched layout that every later paint would inherit.
-        OutputDebugStringW(L"traybar: SetWindowPos failed in WM_DPICHANGED; rolling back DPI\n");
-        m_dpi = previousDpi;
-        if (!RebuildFonts() || !CreateDrawingObjects()) {
-            OutputDebugStringW(L"traybar: failed to restore GDI resources after DPI rollback\n");
+    BOOL positioned = SetWindowPos(m_hwnd, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!positioned) {
+        // Give transient desktop/z-order failures one retry before resyncing.
+        positioned = SetWindowPos(m_hwnd, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (!positioned) {
+        // The OS has already assigned the new-DPI monitor to the window, so
+        // "rolling back" to the old m_dpi would disagree with GetDpiForWindow().
+        // Resync layout resources to the DPI Windows actually reports instead.
+        OutputDebugStringW(L"traybar: SetWindowPos failed in WM_DPICHANGED; resyncing to window DPI\n");
+        UINT actualDpi = GetDpiForWindow(m_hwnd);
+        if (actualDpi == 0) {
+            actualDpi = 96;
+        }
+        m_dpi = actualDpi;
+        const bool fontsRestored = RebuildFonts();
+        const bool objectsRestored = CreateDrawingObjects();
+        if (!fontsRestored || !objectsRestored) {
+            OutputDebugStringW(L"traybar: failed to restore GDI resources after DPI change failure\n");
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
@@ -1308,8 +1564,8 @@ bool TraybarApp::CreateDrawingObjects() {
     if (panel == nullptr || track == nullptr || green == nullptr ||
         cyan == nullptr || yellow == nullptr || red == nullptr || border == nullptr) {
         auto discard = [](auto object) {
-            if (object != nullptr) {
-                DeleteObject(object);
+            if (object != nullptr && !DeleteObject(object)) {
+                OutputDebugStringW(L"traybar: DeleteObject(partial drawing object) failed\n");
             }
         };
         discard(panel);
@@ -1348,7 +1604,8 @@ bool TraybarApp::EnsureBackBuffer(HDC referenceDc, int width, int height) {
             return false;
         }
     }
-    if (m_memBitmap != nullptr && m_backBufferWidth == width && m_backBufferHeight == height) {
+    if (m_memDC != nullptr && m_memBitmap != nullptr &&
+        m_backBufferWidth == width && m_backBufferHeight == height) {
         return true;
     }
 
@@ -1379,19 +1636,30 @@ bool TraybarApp::EnsureBackBuffer(HDC referenceDc, int width, int height) {
 
 void TraybarApp::DestroyBackBuffer() {
     if (m_memDC != nullptr) {
+        bool canDeleteBitmap = true;
         if (m_memOldBitmap != nullptr) {
-            if (!IsValidGdiObject(SelectObject(m_memDC, m_memOldBitmap))) {
+            if (IsValidGdiObject(SelectObject(m_memDC, m_memOldBitmap))) {
+                m_memOldBitmap = nullptr;
+            } else {
                 OutputDebugStringW(L"traybar: failed to restore original bitmap\n");
+                canDeleteBitmap = false;
             }
-            m_memOldBitmap = nullptr;
         }
         if (m_memBitmap != nullptr) {
-            if (!DeleteObject(m_memBitmap)) {
-                OutputDebugStringW(L"traybar: failed to delete back buffer bitmap\n");
+            if (canDeleteBitmap) {
+                if (!DeleteObject(m_memBitmap)) {
+                    OutputDebugStringW(L"traybar: failed to delete back buffer bitmap\n");
+                }
+            } else {
+                // The bitmap is still selected into the DC and cannot be deleted
+                // safely; drop the reference after logging so state stays coherent.
+                OutputDebugStringW(L"traybar: back buffer bitmap left selected; skipping DeleteObject\n");
             }
             m_memBitmap = nullptr;
         }
-        DeleteDC(m_memDC);
+        if (!DeleteDC(m_memDC)) {
+            OutputDebugStringW(L"traybar: DeleteDC failed for back buffer\n");
+        }
         m_memDC = nullptr;
     } else if (m_memBitmap != nullptr) {
         if (!DeleteObject(m_memBitmap)) {
@@ -1483,6 +1751,7 @@ void TraybarApp::DrawScene(HDC dc, int width, int height) const {
         return;
     }
 
+    const int savedFrameDc = SaveDC(dc);
     SetBkMode(dc, TRANSPARENT);
     RECT full{0, 0, width, height};
 
@@ -1610,7 +1879,7 @@ void TraybarApp::DrawScene(HDC dc, int width, int height) const {
                 GetTextExtentPoint32W(dc, upText, upLength, &upSize)) {
                 const int gap = Scale(16);
                 const int totalWidth = downSize.cx + gap + upSize.cx;
-                const int minX = left + Scale(44);
+                const int minX = left + Scale(kNetLabelReserve);
                 int x = right - totalWidth;
                 const bool needsClip = (x < minX);
                 if (needsClip) {
@@ -1629,13 +1898,19 @@ void TraybarApp::DrawScene(HDC dc, int width, int height) const {
                     TextOutW(dc, x, y, downText, downLength);
                     SetTextColor(dc, kColorNetUp);
                     TextOutW(dc, x + downSize.cx + gap, y, upText, upLength);
-                    RestoreDC(dc, savedDc);
+                    if (!RestoreDC(dc, savedDc)) {
+                        OutputDebugStringW(L"traybar: RestoreDC failed for NET row\n");
+                    }
                 }
                 // Without a saved DC state the row cannot be clipped safely, so the
                 // rate text is skipped instead of painting over the label or border.
             }
             SelectObject(dc, oldFont);
         }
+    }
+
+    if (savedFrameDc != 0 && !RestoreDC(dc, savedFrameDc)) {
+        OutputDebugStringW(L"traybar: RestoreDC failed at the end of DrawScene\n");
     }
 }
 
@@ -1656,9 +1931,7 @@ void TraybarApp::SampleMetrics() {
                                static_cast<double>(m_ramTotalBytes);
         m_ramPercent = PercentToDisplay(percent);
     } else {
-        m_ramTotalBytes = 0;
-        m_ramUsedBytes = 0;
-        m_ramPercent = 0;
+        // Keep the last valid sample across a transient API failure.
     }
 
     // CPU: GetSystemTimes deltas. Kernel time already includes idle time.
@@ -1702,36 +1975,41 @@ void TraybarApp::SampleMetrics() {
             }
         }
     } else {
-        m_cpuPercent = 0.0;
+        // Keep the last valid CPU sample across a transient API failure.
     }
     m_cpuDisplayPercent = PercentToDisplay(m_cpuPercent);
 
     // Network: snapshot active non-loopback interfaces.
     std::vector<NetworkBaseline> currentInterfaces;
     bool tableOk = false;
-    PMIB_IF_TABLE2 table = nullptr;
-    const NETIO_STATUS tableStatus = GetIfTable2(&table);
+    PMIB_IF_TABLE2 rawTable = nullptr;
+    const NETIO_STATUS tableStatus = GetIfTable2(&rawTable);
+    std::unique_ptr<MIB_IF_TABLE2, MibTableDeleter> table(
+        (tableStatus == NO_ERROR) ? rawTable : nullptr);
     if (tableStatus == NO_ERROR && table != nullptr) {
-        tableOk = true;
-        currentInterfaces.reserve(table->NumEntries);
-        for (ULONG i = 0; i < table->NumEntries; ++i) {
-            const MIB_IF_ROW2& row = table->Table[i];
-            if (row.OperStatus != IfOperStatusUp) {
-                continue;
+        try {
+            currentInterfaces.reserve(table->NumEntries);
+            for (ULONG i = 0; i < table->NumEntries; ++i) {
+                const MIB_IF_ROW2& row = table->Table[i];
+                if (row.OperStatus != IfOperStatusUp) {
+                    continue;
+                }
+                if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) {
+                    continue;
+                }
+                currentInterfaces.push_back(NetworkBaseline{
+                    static_cast<ULONGLONG>(row.InterfaceLuid.Value),
+                    static_cast<ULONGLONG>(row.InOctets),
+                    static_cast<ULONGLONG>(row.OutOctets)});
             }
-            if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) {
-                continue;
-            }
-            currentInterfaces.push_back(NetworkBaseline{
-                static_cast<ULONGLONG>(row.InterfaceLuid.Value),
-                static_cast<ULONGLONG>(row.InOctets),
-                static_cast<ULONGLONG>(row.OutOctets)});
+            tableOk = true;
+        } catch (const std::bad_alloc&) {
+            OutputDebugStringW(L"traybar: network snapshot allocation failed\n");
+            currentInterfaces.clear();
+            tableOk = false;
         }
-        FreeMibTable(table);
-        table = nullptr;
     }
-    // On failure GetIfTable2 does not guarantee a valid out-pointer, so the
-    // error branch deliberately frees nothing; `table` is still nullptr there.
+    // table is released by MibTableDeleter on every exit path.
 
     LARGE_INTEGER now{};
     const bool haveCounter = (m_qpcFrequency.QuadPart > 0) && (QueryPerformanceCounter(&now) != FALSE);
@@ -1749,44 +2027,50 @@ void TraybarApp::SampleMetrics() {
             if (elapsedTicks > 0) {
                 const double elapsedSeconds = static_cast<double>(elapsedTicks) /
                                               static_cast<double>(m_qpcFrequency.QuadPart);
-                ULONGLONG inDeltaTotal = 0;
-                ULONGLONG outDeltaTotal = 0;
-                std::vector<NetworkBaseline> nextBaselines;
-                nextBaselines.reserve(currentInterfaces.size());
+                try {
+                    ULONGLONG inDeltaTotal = 0;
+                    ULONGLONG outDeltaTotal = 0;
+                    std::vector<NetworkBaseline> nextBaselines;
+                    nextBaselines.reserve(currentInterfaces.size());
 
-                for (const NetworkBaseline& current : currentInterfaces) {
-                    ULONGLONG inDelta = 0;
-                    ULONGLONG outDelta = 0;
-                    for (const NetworkBaseline& previous : m_netBaselines) {
-                        if (previous.luid != current.luid) {
-                            continue;
+                    for (const NetworkBaseline& current : currentInterfaces) {
+                        ULONGLONG inDelta = 0;
+                        ULONGLONG outDelta = 0;
+                        for (const NetworkBaseline& previous : m_netBaselines) {
+                            if (previous.luid != current.luid) {
+                                continue;
+                            }
+                            // A lower per-interface counter means reset/wrap: zero delta for
+                            // this adapter, then continue from its new value next tick.
+                            if (current.inOctets >= previous.inOctets) {
+                                inDelta = current.inOctets - previous.inOctets;
+                            }
+                            if (current.outOctets >= previous.outOctets) {
+                                outDelta = current.outOctets - previous.outOctets;
+                            }
+                            break;
                         }
-                        // A lower per-interface counter means reset/wrap: zero delta for
-                        // this adapter, then continue from its new value next tick.
-                        if (current.inOctets >= previous.inOctets) {
-                            inDelta = current.inOctets - previous.inOctets;
-                        }
-                        if (current.outOctets >= previous.outOctets) {
-                            outDelta = current.outOctets - previous.outOctets;
-                        }
-                        break;
+                        // Interfaces absent from the previous snapshot (new adapters or
+                        // adapters coming back Up) contribute no delta on their first tick.
+                        inDeltaTotal = SaturatingAdd(inDeltaTotal, inDelta);
+                        outDeltaTotal = SaturatingAdd(outDeltaTotal, outDelta);
+                        nextBaselines.push_back(current);
                     }
-                    // Interfaces absent from the previous snapshot (new adapters or
-                    // adapters coming back Up) contribute no delta on their first tick.
-                    inDeltaTotal = SaturatingAdd(inDeltaTotal, inDelta);
-                    outDeltaTotal = SaturatingAdd(outDeltaTotal, outDelta);
-                    nextBaselines.push_back(current);
-                }
 
-                // Replaces the baseline set: disappeared/Down interfaces are dropped, so
-                // their accumulated lifetime octets can never reappear as a spike.
-                m_netBaselines.swap(nextBaselines);
-                m_netBaselineCounter = now;
+                    // Replaces the baseline set: disappeared/Down interfaces are dropped, so
+                    // their accumulated lifetime octets can never reappear as a spike.
+                    m_netBaselines.swap(nextBaselines);
+                    m_netBaselineCounter = now;
 
-                if (elapsedSeconds > 0.000001) {
-                    m_netDownBytesPerSecond = static_cast<double>(inDeltaTotal) / elapsedSeconds;
-                    m_netUpBytesPerSecond = static_cast<double>(outDeltaTotal) / elapsedSeconds;
-                } else {
+                    if (elapsedSeconds > 0.000001) {
+                        m_netDownBytesPerSecond = static_cast<double>(inDeltaTotal) / elapsedSeconds;
+                        m_netUpBytesPerSecond = static_cast<double>(outDeltaTotal) / elapsedSeconds;
+                    } else {
+                        m_netDownBytesPerSecond = 0.0;
+                        m_netUpBytesPerSecond = 0.0;
+                    }
+                } catch (const std::bad_alloc&) {
+                    OutputDebugStringW(L"traybar: network baseline allocation failed\n");
                     m_netDownBytesPerSecond = 0.0;
                     m_netUpBytesPerSecond = 0.0;
                 }
@@ -1811,10 +2095,10 @@ void TraybarApp::RefreshTooltipText() {
     FormatRate(m_netDownBytesPerSecond, downRate, ARRAYSIZE(downRate));
     FormatRate(m_netUpBytesPerSecond, upRate, ARRAYSIZE(upRate));
 
-    const int written = swprintf_s(m_tooltip, ARRAYSIZE(m_tooltip),
-                                   L"CPU %d%% | RAM %d%% | \u2193 %ls \u2191 %ls",
-                                   ClampPercent(m_cpuDisplayPercent), ClampPercent(m_ramPercent),
-                                   downRate, upRate);
+    const int written = _snwprintf_s(m_tooltip, ARRAYSIZE(m_tooltip), _TRUNCATE,
+                                     L"CPU %d%% | RAM %d%% | \u2193 %ls \u2191 %ls",
+                                     ClampPercent(m_cpuDisplayPercent), ClampPercent(m_ramPercent),
+                                     downRate, upRate);
     if (written < 0) {
         wcsncpy_s(m_tooltip, L"traybar", _TRUNCATE);
     }
@@ -1830,6 +2114,7 @@ NOTIFYICONDATAW TraybarApp::MakeTrayData(UINT flags) const {
     data.hWnd = m_hwnd;
     data.uID = kNotifyIconId;
     data.uFlags = flags;
+    data.uVersion = NOTIFYICON_VERSION_4;
     if ((flags & NIF_MESSAGE) != 0) {
         data.uCallbackMessage = kTrayCallbackMessage;
     }
@@ -1860,6 +2145,10 @@ bool TraybarApp::AddTrayIcon() {
         }
     }
     m_trayAdded = true;
+    NOTIFYICONDATAW versionData = MakeTrayData(0);
+    if (!Shell_NotifyIconW(NIM_SETVERSION, &versionData)) {
+        OutputDebugStringW(L"traybar: NIM_SETVERSION failed\n");
+    }
     return true;
 }
 
@@ -1897,13 +2186,26 @@ void TraybarApp::OnTaskbarCreated() {
 }
 
 void TraybarApp::OnTrayCallback(WPARAM wParam, LPARAM lParam) {
-    // Legacy notification format (no NIM_SETVERSION call): wParam is icon id,
-    // LOWORD(lParam) is the mouse/context event.
+    const UINT event = LOWORD(lParam);
+    const UINT iconId = HIWORD(lParam);
+
+    // NOTIFYICON_VERSION_4: HIWORD(lParam) is the icon id, LOWORD(lParam) is the
+    // notification event, and wParam holds the cursor coordinates.
+    if (iconId == kNotifyIconId) {
+        if (event == NIN_SELECT || event == NIN_KEYSELECT) {
+            ToggleWidget();
+        } else if (event == WM_CONTEXTMENU) {
+            ShowTrayMenu();
+        }
+        return;
+    }
+
+    // Legacy fallback (in case the shell did not apply the version request):
+    // wParam is the icon id and LOWORD(lParam) is the mouse message.
     if (static_cast<UINT>(wParam) != kNotifyIconId) {
         return;
     }
-    const UINT event = LOWORD(lParam);
-    if (event == WM_LBUTTONUP) {
+    if (event == WM_LBUTTONUP || event == NIN_SELECT || event == NIN_KEYSELECT) {
         ToggleWidget();
     } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
         ShowTrayMenu();
@@ -1935,7 +2237,9 @@ void TraybarApp::ShowTrayMenu() {
 
         // Required by the notification-area menu pattern so the menu dismisses
         // correctly when the user clicks elsewhere.
-        SetForegroundWindow(m_hwnd);
+        if (!SetForegroundWindow(m_hwnd)) {
+            OutputDebugStringW(L"traybar: SetForegroundWindow failed for tray menu\n");
+        }
         command = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                                      cursor.x, cursor.y, m_hwnd, nullptr));
         PostMessageW(m_hwnd, WM_NULL, 0, 0);
@@ -2036,6 +2340,7 @@ void TraybarApp::HideWidget() {
     }
     if (m_dragging) {
         m_dragging = false;
+        m_dragMoved = false;
         if (GetCapture() == m_hwnd) {
             ReleaseCapture();
         }
@@ -2083,9 +2388,11 @@ void TraybarApp::OnLButtonDown() {
 
     SetCapture(m_hwnd);
     if (GetCapture() != m_hwnd) {
+        OutputDebugStringW(L"traybar: SetCapture failed; drag not started\n");
         return;
     }
     m_dragging = true;
+    m_dragMoved = false;
     m_dragOffsetX = cursor.x - rect.left;
     m_dragOffsetY = cursor.y - rect.top;
 }
@@ -2094,13 +2401,18 @@ void TraybarApp::OnMouseMove() {
     if (!m_dragging || m_hwnd == nullptr) {
         return;
     }
-    if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+    // GetAsyncKeyState reflects the physical button, unlike GetKeyState which
+    // tracks this thread's message-queue state and can lag behind during drags.
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
         // The button state can be lost if capture was broken externally.
         m_dragging = false;
         if (GetCapture() == m_hwnd) {
             ReleaseCapture();
         }
-        SaveSettings();
+        if (m_dragMoved) {
+            m_dragMoved = false;
+            SaveSettings();
+        }
         return;
     }
 
@@ -2108,20 +2420,49 @@ void TraybarApp::OnMouseMove() {
     if (!GetCursorPos(&cursor)) {
         return;
     }
-    const int x = cursor.x - m_dragOffsetX;
-    const int y = cursor.y - m_dragOffsetY;
-    SetWindowPos(m_hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int x = cursor.x - m_dragOffsetX;
+    int y = cursor.y - m_dragOffsetY;
+
+    RECT current{};
+    if (GetWindowRect(m_hwnd, &current)) {
+        const int width = current.right - current.left;
+        const int height = current.bottom - current.top;
+        const HMONITOR monitor = MonitorFromPoint(POINT{cursor.x, cursor.y}, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+            const int workLeft = static_cast<int>(info.rcWork.left);
+            const int workTop = static_cast<int>(info.rcWork.top);
+            const int workRight = static_cast<int>(info.rcWork.right);
+            const int workBottom = static_cast<int>(info.rcWork.bottom);
+            const int maxX = std::max(workLeft, workRight - width);
+            const int maxY = std::max(workTop, workBottom - height);
+            x = std::clamp(x, workLeft, maxX);
+            y = std::clamp(y, workTop, maxY);
+        }
+        if (x != current.left || y != current.top) {
+            if (SetWindowPos(m_hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+                m_dragMoved = true;
+            } else {
+                OutputDebugStringW(L"traybar: SetWindowPos failed during drag\n");
+            }
+        }
+    }
 }
 
 void TraybarApp::OnLButtonUp() {
     if (!m_dragging || m_hwnd == nullptr) {
         return;
     }
+    const bool moved = m_dragMoved;
     m_dragging = false;
+    m_dragMoved = false;
     if (GetCapture() == m_hwnd) {
         ReleaseCapture();  // WM_CAPTURECHANGED sees m_dragging == false and skips saving
     }
-    SaveSettings();
+    if (moved) {
+        SaveSettings();
+    }
 }
 
 }  // namespace
@@ -2131,26 +2472,29 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ PWSTR, _I
 
     // Single instance per logged-on session. The mutex is released automatically
     // by the kernel if the process crashes.
-    SetLastError(0);
-    HANDLE singleInstanceMutex = CreateMutexW(nullptr, FALSE, kMutexName);
-    if (singleInstanceMutex == nullptr) {
-        if (GetLastError() == ERROR_ACCESS_DENIED) {
-            if (NotifyExistingInstance()) {
-                return 0;
-            }
-            OutputDebugStringW(L"traybar: failed to notify the existing instance\n");
-            return 1;
-        }
+    HANDLE singleInstanceMutex = nullptr;
+    const MutexAcquireResult acquireResult = TryAcquireInstanceMutex(singleInstanceMutex);
+    if (acquireResult == MutexAcquireResult::Failed) {
+        OutputDebugStringW(L"traybar: CreateMutexW failed\n");
         return 1;
     }
-    const DWORD mutexError = GetLastError();
-    if (mutexError == ERROR_ALREADY_EXISTS) {
-        CloseHandle(singleInstanceMutex);
+    if (acquireResult == MutexAcquireResult::AlreadyExists) {
         if (NotifyExistingInstance()) {
             return 0;
         }
-        OutputDebugStringW(L"traybar: failed to notify the existing instance\n");
-        return 1;
+        // The owner may have exited between our mutex check and the notification.
+        // Give it a short grace period to release the mutex, then try to become
+        // the owner ourselves instead of leaving no instance running.
+        for (int retry = 0; retry < 10 && singleInstanceMutex == nullptr; ++retry) {
+            Sleep(50);
+            if (TryAcquireInstanceMutex(singleInstanceMutex) == MutexAcquireResult::Failed) {
+                break;
+            }
+        }
+        if (singleInstanceMutex == nullptr) {
+            OutputDebugStringW(L"traybar: failed to notify the existing instance\n");
+            return 1;
+        }
     }
 
     int exitCode = 1;
